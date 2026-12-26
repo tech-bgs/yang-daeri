@@ -1,9 +1,9 @@
 // 새해 계획 양 — Waveshare ESP32-S3-Touch-AMOLED-1.64
 // 누르는 법: 고를 때는 보이는 것을 바로 누른다. 평소에는 가운데 = 했어, 양옆이나 밀기 = 다른 목표, 길게(1초) = 메뉴
 // 무엇을 언제 보여 줄지는 flow.h, 그리기와 터치와 저장은 이 파일.
-// 날짜는 맥에서 받는다(시리얼 T). 전원이 꺼지면 마지막으로 저장한 시각부터 이어 간다.
-// 시리얼: l 왼쪽, m 가운데, r 오른쪽, P<x>,<y> 그 자리, < > 밀기, L 길게, T<초> 지금 시각(한국 시각), N 하루 넘기기, R 모두 지우고 처음부터, B 껐다 켜기, V 화면 180도, C 얼굴색 바꾸기, S 화면을 맥으로, d 상태
-// 보드의 BOOT 버튼도 화면을 180도 돌린다.
+// 날짜는 이 프로그램을 보드에 넣은 때부터 센다. 전원이 꺼지면 마지막으로 저장한 시각부터 이어 간다(시리얼 T로 맞출 수도 있다).
+// 시리얼: l 왼쪽, m 가운데, r 오른쪽, P<x>,<y> 그 자리, < > 밀기, L 길게, T<초> 지금 시각(한국 시각), N 하루 넘기기, R 모두 지우고 처음부터, B 껐다 켜기, V 거꾸로 세운 셈 치고 시험(껐다 켜면 원래대로), G 기울기 보기, C 얼굴색 바꾸기, S 화면을 맥으로, d 상태
+// 화면은 기울기 센서로 늘 바로 선다. 보드의 단추는 쓰지 않는다.
 #pragma GCC optimize("O3")
 #include <Arduino_GFX_Library.h>
 #include <Preferences.h>
@@ -36,8 +36,33 @@ static bool ftRead(uint8_t reg, uint8_t *v, int n) {
 }
 static void ftWrite(uint8_t reg, uint8_t v) { Wire.beginTransmission(0x38); Wire.write(reg); Wire.write(v); Wire.endTransmission(); }
 static void press(int k, int x = 0, int y = 0) { lastPress = k; int e = k | x << 4 | y << 16; xQueueSend(presses, &e, 0); }
+// ---- 화면 바로 세우기: 보드의 기울기 센서(QMI8658) ----
+static volatile float grav[3] = {0, 0, 0}; static volatile int turn = -1; static volatile bool imuOk = false;  // turn: 화면이 있어야 할 방향
+static const int DOWN_AXIS = 1; static volatile float downSign = -1;  // 양이 똑바로 서 있을 때 아래를 보는 축과 방향
+static void wireStart() {  // 다시 켜질 때 센서가 말하던 중이었으면 선을 붙잡고 있으므로 먼저 풀어 준다
+  pinMode(47, INPUT_PULLUP); pinMode(48, OUTPUT_OPEN_DRAIN);
+  for (int i = 0; i < 18; i++) { digitalWrite(48, i & 1); delayMicroseconds(10); }
+  pinMode(47, OUTPUT_OPEN_DRAIN); digitalWrite(47, LOW); delayMicroseconds(10); digitalWrite(48, HIGH); delayMicroseconds(10); digitalWrite(47, HIGH); delayMicroseconds(10);
+  Wire.begin(47, 48, 400000); Wire.setTimeOut(20);
+}
+static bool imuW(uint8_t reg, uint8_t v) { Wire.beginTransmission(0x6B); Wire.write(reg); Wire.write(v); return Wire.endTransmission() == 0; }
+static bool imuR(uint8_t reg, uint8_t *v, int n) {
+  Wire.beginTransmission(0x6B); Wire.write(reg);
+  if (Wire.endTransmission(false) != 0 || (int)Wire.requestFrom(0x6B, n) != n) return false;
+  for (int i = 0; i < n; i++) v[i] = Wire.read();
+  return true;
+}
+static void upright(uint32_t t) {  // 0.25초마다 한 번 재고, 1초 넘게 거꾸로면 화면을 돌린다. 눕혀 두면 그대로 둔다
+  static uint32_t at = 0; static int hold = 0, bad = 0; if (t - at < 250) return; at = t;
+  uint8_t v[6], id = 0;
+  if (!imuOk) { if (bad && bad++ < 20) return; bad = 1; imuW(0x60, 0xB0); vTaskDelay(pdMS_TO_TICKS(30)); imuOk = imuR(0x00, &id, 1) && id == 0x05 && imuW(0x08, 0) && imuW(0x02, 0x40) && imuW(0x03, 0x13) && imuW(0x06, 0) && imuW(0x08, 1); return; }  // 처음부터 다시 켜기, ±4g
+  if (!imuR(0x35, v, 6)) { imuOk = false; return; }
+  for (int i = 0; i < 3; i++) grav[i] = grav[i] + ((int16_t)(v[i * 2] | v[i * 2 + 1] << 8) / 8192.0f - grav[i]) * .5f;
+  float d = grav[DOWN_AXIS] * downSign; int w = d > .5f ? 0 : d < -.5f ? 1 : flip;
+  if (w == flip) hold = 0; else if (++hold >= 4) { turn = w; hold = 0; }
+}
 static void touchTask(void *) {
-  Wire.begin(47, 48, 400000);
+  wireStart();
   ftWrite(0x00, 0); ftWrite(0xA5, 0);
   uint8_t id; if (ftRead(0xA3, &id, 1)) touchId = id;
   bool down = false, held = false; uint32_t downAt = 0, upAt = 0, repAt = 0; int x = 0, y = 0, x0 = 0, lost = 0;
@@ -57,6 +82,7 @@ static void touchTask(void *) {
         down = false; upAt = t; if (held) {} else if (abs(x - x0) > 70) press(x < x0 ? NEXT : PREV); else press(MID, x, y);
       }
     }
+    if (!down) upright(t);
     vTaskDelay(pdMS_TO_TICKS(12));
   }
 }
@@ -200,6 +226,11 @@ static void push() {
 // ---- 날짜와 저장 ----
 uint32_t frames = 0, fpsAt = 0, drawUs = 0, flushUs = 0; float fps = 0; bool synced = false;
 static void setClock(uint32_t s) { timeval v = {(time_t)s, 0}; settimeofday(&v, nullptr); }
+static uint32_t builtAt() {  // 이 프로그램을 만든(보드에 넣은) 때
+  static const char MO[] = "JanFebMarAprMayJunJulAugSepOctNovDec"; char m[4] = ""; tm b = {}; int y = 0;
+  sscanf(__DATE__, "%3s %d %d", m, &b.tm_mday, &y); sscanf(__TIME__, "%d:%d:%d", &b.tm_hour, &b.tm_min, &b.tm_sec);
+  const char *q = strstr(MO, m); b.tm_mon = q ? (q - MO) / 3 : 0; b.tm_year = y - 1900; return mktime(&b);
+}
 static int dayNow() { return time(nullptr) / 86400; }
 static void store() { prefs.putBytes("save3", &S0, sizeof S0); prefs.putUInt("clock", (uint32_t)time(nullptr)); }
 static void load() {
@@ -209,33 +240,33 @@ static void load() {
   if (prefs.getBytes("save2", o, sizeof o) == sizeof o && o[0] == 2 && o[1] >= 0 && o[1] < NG && !o[10]) { S0.n = 1; S0.seen = o[9]; S0.it[0] = {o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8], o[11], o[12], o[13]}; }
   store();
 }
-static void setFlip() { flip = !flip; prefs.putInt("flip", flip); makeBg(); }
+static void setFlip(int f) { flip = f; prefs.putInt("flip", flip); makeBg(); }
 static void setSkin(int k) { skin = (k + 3) % 3; prefs.putInt("skin", skin); panel->setBrightness(skin ? 170 : 210); makeBg(); }  // 밝은 바탕은 눈부시지 않게 조금 어둡게
 static void shot() {
   const uint8_t *q = (const uint8_t *)fb; size_t left = PANEL_W * PANEL_H * 2; Serial.printf("\n@SHOT %d %u\n", flip, (unsigned)left);
   for (uint32_t s = millis(); left && millis() - s < 4000;) { size_t n = Serial.write(q, left > 512 ? 512 : left); q += n; left -= n; if (!n) delay(1); }
 }
 void setup() {
-  Serial.begin(115200); Serial.setTxTimeoutMs(50); pinMode(0, INPUT_PULLUP);
+  Serial.begin(115200); Serial.setTxTimeoutMs(50);
   if (!cv->begin()) Serial.println("screen failed");
   fb = cv->getFramebuffer(); bgBuf = (uint16_t *)ps_malloc(PANEL_W * PANEL_H * 2);
   prefs.begin("sheep", false); flip = prefs.getInt("flip", 0); setSkin(prefs.getInt("skin", 0));
-  setClock(prefs.getUInt("clock", 1798156800));
+  uint32_t ck = prefs.getUInt("clock", 0), bt = builtAt(); setClock(ck > bt ? ck : bt);
   load();
   presses = xQueueCreate(8, sizeof(int));
   xTaskCreatePinnedToCore(touchTask, "touch", 4096, nullptr, 2, nullptr, 0);
   go(WAKE);
 }
 void loop() {
-  static uint32_t last = 0; static bool boot = true;
+  static uint32_t last = 0;
   uint32_t t = millis(); float dt = cl((t - last) / 1000.0f, 0, .05f); last = t;
   int k; while (xQueueReceive(presses, &k, 0)) { int e = k & 15; if (e == LONG) onLong(); else if (e == NEXT || e == PREV) onSwipe(e == NEXT ? 1 : -1); else onTap(k >> 4 & 0xFFF, k >> 16); }
-  bool b = digitalRead(0); if (!b && boot) setFlip(); boot = b;
+  if (turn >= 0) { int w = turn; turn = -1; if (w != flip) setFlip(w); }
   while (Serial.available()) { char c = Serial.read();
     if (c == 'l') onTap(48, 140); if (c == 'm') onTap(228, 140); if (c == 'r') onTap(408, 140); if (c == 'L') onLong(); if (c == '>') onSwipe(1); if (c == '<') onSwipe(-1);
     if (c == 'P') { Serial.setTimeout(60); int x = Serial.parseInt(), y = Serial.parseInt(); onTap(x, y); }
     if (c == 'K') { Serial.setTimeout(60); float v[6]; for (float &q : v) q = Serial.parseInt(); SKINS[skin].cheek = {v[0], v[1], v[2]}; SKINS[skin].nose = {v[3], v[4], v[5]}; }  // 볼 색, 코 색 바로 바꿔 보기(껐다 켜면 원래대로)
-    if (c == 'V') setFlip(); if (c == 'C') setSkin(skin + 1); if (c == 'S') shot(); if (c == 'B') ESP.restart();
+    if (c == 'V') downSign = -downSign; if (c == 'G') Serial.printf("grav=%.2f,%.2f,%.2f imu=%d flip=%d built=%u clock=%u\n", grav[0], grav[1], grav[2], imuOk, flip, (unsigned)builtAt(), (unsigned)time(nullptr)); if (c == 'C') setSkin(skin + 1); if (c == 'S') shot(); if (c == 'B') ESP.restart();
     if (c == 'R') { S0 = {}; S0.ver = 3; S0.seen = dayNow(); cur = 0; sum = false; undoDay = -1; store(); go(WAKE); }
     if (c == 'N' && S0.n) { S0.skip++; jump = true; }
     if (c == 'T') { Serial.setTimeout(60); uint32_t v = Serial.parseInt(); if (v > 1700000000) { setClock(v); synced = true; prefs.putUInt("clock", v); } }
